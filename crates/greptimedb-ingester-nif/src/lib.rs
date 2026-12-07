@@ -1,5 +1,5 @@
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt;
@@ -20,8 +20,6 @@ use runtime::{Context, RuntimeOwner, RuntimeResource};
 use rustler::env::SavedTerm;
 
 static FIPS_ENABLED: AtomicBool = AtomicBool::new(false);
-
-const STREAM_RESPONSE_DRAIN_INTERVAL: usize = 256;
 
 pub mod atoms;
 mod codec;
@@ -90,7 +88,6 @@ impl DefaultsCache {
 pub struct StreamWriterResource {
     id: usize,
     schema: TableSchema,
-    submitted_batches: AtomicUsize,
     runtime: Arc<RuntimeOwner>,
     closed: AtomicBool,
 }
@@ -2018,7 +2015,6 @@ async fn perform_stream(
             Ok(Value::Writer(ResourceArc::new(StreamWriterResource {
                 id,
                 schema,
-                submitted_batches: AtomicUsize::new(0),
                 runtime: client.runtime.clone(),
                 closed: AtomicBool::new(false),
             })))
@@ -2073,7 +2069,7 @@ async fn perform_stream(
                     "Writer is closed",
                 ))
             })?;
-            let result = writer.write_rows_async(rows).await.map_err({
+            let result = writer.write_rows(rows).await.map(|_| ()).map_err({
                 let client = client.clone();
                 move |error| {
                     client.invalidate_channels_on(&error);
@@ -2081,16 +2077,6 @@ async fn perform_stream(
                     Failure::native(error, ErrorStage::StreamWrite, write_outcome)
                 }
             });
-            if result.is_ok()
-                && resource.submitted_batches.fetch_add(1, Ordering::Relaxed)
-                    % STREAM_RESPONSE_DRAIN_INTERVAL
-                    == STREAM_RESPONSE_DRAIN_INTERVAL - 1
-            {
-                // Response IDs are not exposed by this driver. Consume completed successes
-                // below the SDK's 1024-entry cleanup threshold; its four in-flight requests
-                // remain tracked for backpressure, errors and finish().
-                let _ = writer.flush_completed_responses();
-            }
             if !resource.closed.load(Ordering::Acquire) {
                 context.insert_writer(resource.id, writer);
             }

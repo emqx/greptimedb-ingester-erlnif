@@ -141,7 +141,7 @@ jobs:
 
       - name: Run network and lifecycle regression tests
         run: |
-          greptime_version=0.17.2
+          greptime_version=1.2.1
           greptime_dir="$RUNNER_TEMP/greptime-regression"
           mkdir -p "$greptime_dir"
           curl -fL --retry 3 \
