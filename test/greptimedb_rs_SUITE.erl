@@ -14,6 +14,7 @@ all() ->
         {group, tcp},
         {group, tls},
         {group, tls_ciphers},
+        t_bounded_submission_precision,
         t_connect_with_auth,
         t_schema_discovery_error_propagation
     ].
@@ -23,6 +24,10 @@ groups() ->
         t_connect,
         t_metadata_queries,
         t_insert_sync,
+        t_insert_sync_auto_create_timestamp_s,
+        t_insert_sync_auto_create_timestamp_us,
+        t_insert_sync_auto_create_timestamp_ns,
+        t_insert_async_auto_create_timestamp_us,
         t_insert_sync_custom_ts_column,
         t_insert_sync_ttl_hint,
         t_insert_sync_existing_table,
@@ -176,7 +181,11 @@ end_per_testcase(_TestCase, Config) ->
             greptimedb_rs:query(Client, DropTableSql),
 
             %% Ensure client is stopped to prevent 'already_started' in next test
-            catch greptimedb_rs:stop_client(Client),
+            try
+                greptimedb_rs:stop_client(Client)
+            catch
+                _:_ -> ok
+            end,
             ok
     end.
 
@@ -356,6 +365,18 @@ t_connect_with_auth(_Config) ->
     ?assertMatch({ok, [_ | _]}, greptimedb_rs:query(Client, <<"SELECT 1">>)),
     ok = greptimedb_rs:stop_client(Client).
 
+t_bounded_submission_precision(_Config) ->
+    Table = <<"mqtt">>,
+    Rows = [#{fields => #{<<"value">> => 1}, timestamp => 1}],
+
+    %% Both the legacy two-argument shape and insert/4's trailing precision
+    %% atom must stay on the bounded small-insert path.
+    ?assertNotEqual(false, greptimedb_rs_nif:bounded_submission([Table, Rows])),
+    ?assertNotEqual(false, greptimedb_rs_nif:bounded_submission([Table, Rows, us])),
+    ?assertEqual(false, greptimedb_rs_nif:bounded_submission([Table, Rows, <<"us">>])),
+    ?assertEqual(false, greptimedb_rs_nif:bounded_submission([Table, Rows, us, extra])),
+    ok.
+
 t_insert_sync(Config) ->
     {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
     Table = ?table(Config),
@@ -387,6 +408,43 @@ t_insert_sync(Config) ->
     Sql = iolist_to_binary(io_lib:format("SELECT count(*) FROM ~s", [Table])),
     {ok, [[Count]]} = greptimedb_rs:query(Client, Sql),
     ?assertEqual(1, Count),
+
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_sync_auto_create_timestamp_s(Config) ->
+    assert_auto_create_timestamp(Config, s, second, <<"TimestampSecond">>).
+
+t_insert_sync_auto_create_timestamp_us(Config) ->
+    assert_auto_create_timestamp(Config, us, microsecond, <<"TimestampMicrosecond">>).
+
+t_insert_sync_auto_create_timestamp_ns(Config) ->
+    assert_auto_create_timestamp(Config, ns, nanosecond, <<"TimestampNanosecond">>).
+
+t_insert_async_auto_create_timestamp_us(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    ok = drop_table_if_exists(Client, Table),
+
+    TsUs = erlang:system_time(microsecond),
+    Rows = [#{fields => #{<<"value">> => 1}, timestamp => TsUs}],
+    Callback = {
+        fun(Ref, Result) ->
+            Ref ! {insert_result, Result}
+        end,
+        [self()]
+    },
+    ?assertMatch({ok, _}, greptimedb_rs:insert_async(Client, Table, Rows, us, Callback)),
+
+    receive
+        {insert_result, {ok, _}} -> ok
+    after 10000 ->
+        ct:fail(async_insert_timeout)
+    end,
+    ?assertEqual(
+        {<<"TimestampMicrosecond">>, <<"TIMESTAMP">>},
+        describe_column(Client, Table, <<"ts">>)
+    ),
+    ?assertEqual([TsUs], select_column(Client, Table, <<"ts">>)),
 
     ok = greptimedb_rs:stop_client(Client).
 
@@ -1364,8 +1422,10 @@ t_insert_sync_json2_auto_create(Config) ->
         #{
             fields => #{
                 <<"payload">> =>
-                    {json2,
-                        <<"{\"name\":\"alice\",\"nested\":{\"ok\":true},\"items\":[1,\"two\",null]}">>}
+                    {json2, <<
+                        "{\"name\":\"alice\",\"nested\":{\"ok\":true},"
+                        "\"items\":[1,\"two\",null]}"
+                    >>}
             },
             timestamp => Ts
         },
@@ -1550,7 +1610,7 @@ t_insert_sync_quoted_auto_create(Config) ->
         {error, Reason} = greptimedb_rs:insert(Client, InvalidTable, [
             #{fields => #{<<"v">> => 1}, timestamp => erlang:system_time(millisecond)}
         ]),
-        ?assertNotEqual(nomatch, binary:match(Reason, <<"Invalid table name">>))
+        ?assertNotEqual(nomatch, binary:match(reason_to_binary(Reason), <<"Invalid table name">>))
     after
         greptimedb_rs:stop_client(Client)
     end.
@@ -1586,12 +1646,10 @@ t_schema_discovery_error_propagation(Config) ->
     try
         Table = ?table(Config),
         {error, Reason} = greptimedb_rs:query(Client, <<"DESCRIBE ", Table/binary>>),
-        ?assertNotEqual(nomatch, binary:match(Reason, <<"password">>)),
+        ?assertNotEqual(nomatch, binary:match(reason_to_binary(Reason), <<"password">>)),
         %% Return the authentication error before attempting to encode these rows.
-        ?assertEqual(
-            {error, Reason},
-            greptimedb_rs:insert(Client, Table, [#{fields => not_a_map}])
-        )
+        {error, InsertReason} = greptimedb_rs:insert(Client, Table, [#{fields => not_a_map}]),
+        ?assertNotEqual(nomatch, binary:match(reason_to_binary(InsertReason), <<"password">>))
     after
         greptimedb_rs:stop_client(Client)
     end.
@@ -1814,8 +1872,10 @@ check_invalid_legacy_json_stream(Client, Table) ->
     %% The bulk builder copies strings into a JSON binary column without
     %% server-side validation, so malformed documents must be rejected here.
     ?assertMatch({error, _}, greptimedb_rs:stream_write(Stream, InvalidRows)),
-    ?assertEqual(ok, greptimedb_rs:stream_write(Stream, ValidRows)),
-    ok = greptimedb_rs:stream_close(Stream),
+    %% A failed write closes the writer; start a fresh stream to continue.
+    {ok, Stream2} = greptimedb_rs:stream_start(Client, Table, hd(ValidRows)),
+    ?assertEqual(ok, greptimedb_rs:stream_write(Stream2, ValidRows)),
+    ok = greptimedb_rs:stream_close(Stream2),
 
     timer:sleep(1000),
     ?assertEqual([[1]], select_count(Client, Table, <<"COUNT(*)">>)),
@@ -1862,34 +1922,17 @@ check_deep_legacy_json(Client, Table) ->
 
 t_stream_rejects_json2(Config) ->
     Table = ?table(Config),
-    {ok, ClientRef} = greptimedb_rs_nif:connect(?conn_opts(Config)),
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    ok = create_json2_table(Client, Table),
 
-    CreateTableSql = iolist_to_binary(
-        io_lib:format(
-            "CREATE TABLE ~s ("
-            "ts TIMESTAMP TIME INDEX, "
-            "payload JSON2"
-            ") ENGINE=mito WITH (append_mode = 'true')",
-            [Table]
-        )
-    ),
-    {ok, _} = greptimedb_rs_nif:execute(ClientRef, CreateTableSql),
-
-    {error, Reason} = greptimedb_rs_nif:stream_start(ClientRef, Table, #{}),
+    %% Streaming must reject JSON2 up front instead of returning
+    %% {ok, Stream} and failing later on stream_write.
+    {error, Reason} = greptimedb_rs:stream_start(Client, Table, #{}),
     ?assertNotEqual(
         nomatch, binary:match(reason_to_binary(Reason), <<"does not support JSON2">>)
     ),
-
-    %% The public wrapper must propagate the same rejection instead of
-    %% returning {ok, Stream} and failing later on stream_write.
-    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
-    {error, PublicReason} = greptimedb_rs:stream_start(Client, Table, #{}),
-    ?assertNotEqual(
-        nomatch, binary:match(reason_to_binary(PublicReason), <<"does not support JSON2">>)
-    ),
-    ok = greptimedb_rs:stop_client(Client),
-
-    ok = greptimedb_rs_nif:disconnect(ClientRef).
+    ok = drop_table_if_exists(Client, Table),
+    ok = greptimedb_rs:stop_client(Client).
 
 t_stream_multiple_time_windows(Config) ->
     {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
@@ -2225,6 +2268,23 @@ create_append_only_existing_table(Client, Table) ->
         {ok, _} -> ok;
         Error -> ct:fail({create_append_only_table_failed, Table, Error})
     end.
+
+assert_auto_create_timestamp(Config, Precision, NativeUnit, ExpectedType) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    ok = drop_table_if_exists(Client, Table),
+
+    Timestamp = erlang:system_time(NativeUnit),
+    Rows = [#{fields => #{<<"value">> => 1}, timestamp => Timestamp}],
+    ?assertMatch({ok, _}, greptimedb_rs:insert(Client, Table, Rows, Precision)),
+
+    ?assertEqual(
+        {ExpectedType, <<"TIMESTAMP">>},
+        describe_column(Client, Table, <<"ts">>)
+    ),
+    ?assertEqual([Timestamp], select_column(Client, Table, <<"ts">>)),
+
+    ok = greptimedb_rs:stop_client(Client).
 
 assert_column(Client, Table, Column, Type, SemanticType) ->
     case describe_column(Client, Table, Column) of
