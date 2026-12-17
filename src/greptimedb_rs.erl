@@ -126,6 +126,7 @@
     | unsupported_data_type
     | serialize_metadata
     | schema_mismatch
+    | timestamp_precision_mismatch
     | invalid_column_count
     | invalid_column_index
     | empty_rows
@@ -170,6 +171,8 @@
         stage := error_stage(),
         write_outcome := write_outcome(),
         retry_hint := boolean(),
+        requested_precision => time_unit(),
+        actual_precision => time_unit(),
         message := binary()
     }}.
 -type table() :: binary().
@@ -230,31 +233,27 @@ stop_client(PoolName) ->
 %% Write - Batch Write
 %% ===================================================================
 
-%% @doc Batch write data with millisecond timestamps (blocking).
-%%
-%% New callers that need an explicit timestamp unit should use `insert/4'.
+%% @doc Use the table's time index unit, or milliseconds for a new table (blocking).
 -spec insert(client(), binary(), [map()]) -> {ok, integer()} | {error, reason()}.
 insert(Client, Table, Rows) ->
     call_sync(Client, ?CMD_INSERT, [Table, Rows]).
 
 %% @doc Batch write data (blocking).
 %%
-%% `Precision' describes the unit of integer timestamps in `Rows'. It is used
-%% when the target table is auto-created; existing tables keep their schema.
+%% `Precision' sets the time index unit for a new table. For an existing table,
+%% the driver rejects a mismatch before it sends any rows.
 -spec insert(client(), binary(), [map()], time_unit()) ->
     {ok, integer()} | {error, reason()}.
 insert(Client, Table, Rows, Precision) ->
     call_sync(Client, ?CMD_INSERT, [Table, Rows, Precision]).
 
-%% @doc Batch write data with millisecond timestamps (asynchronous).
-%%
-%% New callers that need an explicit timestamp unit should use `insert_async/5'.
+%% @doc Use the table's time index unit, or milliseconds for a new table (asynchronous).
 -spec insert_async(client(), binary(), [map()], callback()) ->
     {ok, pid()} | {error, reason()}.
 insert_async(Client, Table, Rows, ResultCallback) ->
     call_async(Client, ?CMD_INSERT, [Table, Rows], ResultCallback).
 
-%% @doc Batch write data (asynchronous).
+%% @doc Apply the same precision check as `insert/4' and report the result to the callback.
 -spec insert_async(client(), binary(), [map()], time_unit(), callback()) ->
     {ok, pid()} | {error, reason()}.
 insert_async(Client, Table, Rows, Precision, ResultCallback) ->

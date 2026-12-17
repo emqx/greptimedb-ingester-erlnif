@@ -28,6 +28,10 @@ groups() ->
         t_insert_sync_auto_create_timestamp_us,
         t_insert_sync_auto_create_timestamp_ns,
         t_insert_async_auto_create_timestamp_us,
+        t_insert_sync_precision_mismatch,
+        t_insert_async_precision_mismatch,
+        t_insert_recreated_table_precision,
+        t_insert_legacy_precision,
         t_insert_sync_custom_ts_column,
         t_insert_sync_ttl_hint,
         t_insert_sync_existing_table,
@@ -447,6 +451,111 @@ t_insert_async_auto_create_timestamp_us(Config) ->
     ?assertEqual([TsUs], select_column(Client, Table, <<"ts">>)),
 
     ok = greptimedb_rs:stop_client(Client).
+
+t_insert_sync_precision_mismatch(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    {ok, _} = greptimedb_rs:query(Client, <<
+        "CREATE TABLE ",
+        Table/binary,
+        " (ts TIMESTAMP(6), event_time TIMESTAMP(3) TIME INDEX, v BIGINT)"
+    >>),
+    Rows = [#{fields => #{<<"v">> => 1, <<"ts">> => 1700000000123456}, timestamp => 1700000000123}],
+    Result = greptimedb_rs:insert(Client, Table, Rows, us),
+    assert_precision_mismatch(Result, us, ms),
+    ?assertEqual([[0]], select_count(Client, Table, <<"COUNT(*)">>)),
+    ?assertEqual({ok, 1}, greptimedb_rs:insert(Client, Table, Rows, ms)),
+    ?assertEqual([[1700000000123]], select_count(Client, Table, <<"event_time">>)),
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_async_precision_mismatch(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    {ok, _} = greptimedb_rs:query(Client, <<
+        "CREATE TABLE ", Table/binary, " (ts TIMESTAMP(6) TIME INDEX, v BIGINT)"
+    >>),
+    %% Exceed the 128-row limit for bounded submissions.
+    Rows = [
+        #{fields => #{<<"v">> => I}, timestamp => 1700000000123000 + I}
+     || I <- lists:seq(1, 129)
+    ],
+    Result = await_insert(fun(Cb) -> greptimedb_rs:insert_async(Client, Table, Rows, ms, Cb) end),
+    assert_precision_mismatch(Result, ms, us),
+    ?assertEqual([[0]], select_count(Client, Table, <<"COUNT(*)">>)),
+    ?assertEqual(
+        {ok, 129},
+        await_insert(fun(Cb) -> greptimedb_rs:insert_async(Client, Table, Rows, us, Cb) end)
+    ),
+    ?assertEqual([T || #{timestamp := T} <- Rows], select_column(Client, Table, <<"ts">>)),
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_recreated_table_precision(Config) ->
+    {ok, Client} = greptimedb_rs:start_client((?conn_opts(Config))#{pool_size => 1}),
+    Table = ?table(Config),
+    lists:foreach(
+        fun({Digits, Actual, Requested, Ts}) ->
+            ok = drop_table_if_exists(Client, Table),
+            {ok, _} = greptimedb_rs:query(Client, <<
+                "CREATE TABLE ",
+                Table/binary,
+                " (ts TIMESTAMP(",
+                Digits/binary,
+                ") TIME INDEX, v BIGINT)"
+            >>),
+            Row = #{fields => #{<<"v">> => 1}, timestamp => Ts},
+            ?assertEqual({ok, 1}, greptimedb_rs:insert(Client, Table, [Row], Actual)),
+            Result = greptimedb_rs:insert(Client, Table, [Row#{timestamp := Ts + 1}], Requested),
+            assert_precision_mismatch(Result, Requested, Actual),
+            ?assertEqual([Ts], select_column(Client, Table, <<"ts">>))
+        end,
+        [{<<"0">>, s, ns, 1700000000}, {<<"9">>, ns, s, 1700000000123456789}]
+    ),
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_legacy_precision(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    Row = #{fields => #{<<"v">> => 1}, timestamp => 1700000000123},
+    {ok, 1} = greptimedb_rs:insert(Client, Table, [Row]),
+    assert_column(Client, Table, <<"ts">>, <<"TimestampMillisecond">>, <<"TIMESTAMP">>),
+    ok = drop_table_if_exists(Client, Table),
+    {ok, _} = greptimedb_rs:query(Client, <<
+        "CREATE TABLE ", Table/binary, " (ts TIMESTAMP(9) TIME INDEX, v BIGINT)"
+    >>),
+    Ts = 1700000000123456789,
+    {ok, 1} = greptimedb_rs:insert(Client, Table, [Row#{timestamp := Ts}]),
+    {ok, 1} = await_insert(fun(Cb) ->
+        greptimedb_rs:insert_async(Client, Table, [Row#{timestamp := Ts + 1}], Cb)
+    end),
+    ?assertEqual([Ts, Ts + 1], select_column(Client, Table, <<"ts">>)),
+    ok = greptimedb_rs:stop_client(Client).
+
+assert_precision_mismatch(Result, Requested, Actual) ->
+    ?assertMatch(
+        {error,
+            {greptimedb_error, #{
+                domain := greptimedb,
+                kind := invalid_argument,
+                source := timestamp_precision_mismatch,
+                code := none,
+                message := <<_, _/binary>>,
+                requested_precision := Requested,
+                actual_precision := Actual,
+                stage := insert,
+                retry_hint := false,
+                write_outcome := not_sent
+            }}},
+        Result
+    ).
+
+await_insert(Submit) ->
+    Ref = make_ref(),
+    {ok, _} = Submit({fun(Pid, Result) -> Pid ! {Ref, Result} end, [self()]}),
+    receive
+        {Ref, Result} -> Result
+    after 10000 ->
+        ct:fail(async_insert_timeout)
+    end.
 
 t_insert_sync_custom_ts_column(Config) ->
     ConnOpts = ?conn_opts(Config),

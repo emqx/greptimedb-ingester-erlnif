@@ -6,7 +6,7 @@ use futures::FutureExt;
 use std::time::{Duration, Instant};
 
 use greptime_proto::v1::auth_header::AuthScheme;
-use greptime_proto::v1::Basic;
+use greptime_proto::v1::{Basic, SemanticType};
 use greptimedb_ingester::channel_manager::{ChannelConfig, ChannelManager};
 use greptimedb_ingester::client::Client;
 use greptimedb_ingester::database::Database;
@@ -774,7 +774,7 @@ impl Input {
 
 enum Request {
     Execute(String),
-    Insert(String, Input, ColumnDataType),
+    Insert(String, Input, Option<ColumnDataType>),
     StreamStart(String),
     StreamWrite(ResourceArc<StreamWriterResource>, Input),
     StreamClose(ResourceArc<StreamWriterResource>),
@@ -789,12 +789,12 @@ impl Request {
             (c, [table, rows]) if c == atoms::insert() => Ok(Self::Insert(
                 table.decode()?,
                 Input::new(*rows, small),
-                ColumnDataType::TimestampMillisecond,
+                None,
             )),
             (c, [table, rows, precision]) if c == atoms::insert() => Ok(Self::Insert(
                 table.decode()?,
                 Input::new(*rows, small),
-                timestamp_data_type(*precision)?,
+                Some(timestamp_data_type(*precision)?),
             )),
             (c, [table, _]) if c == atoms::stream_start() => Ok(Self::StreamStart(table.decode()?)),
             (c, [writer, rows]) if c == atoms::stream_write() => Ok(Self::StreamWrite(
@@ -817,19 +817,58 @@ impl Request {
     }
 }
 
+fn timestamp_units() -> [(Atom, ColumnDataType); 4] {
+    [
+        (atoms::s(), ColumnDataType::TimestampSecond),
+        (atoms::ms(), ColumnDataType::TimestampMillisecond),
+        (atoms::us(), ColumnDataType::TimestampMicrosecond),
+        (atoms::ns(), ColumnDataType::TimestampNanosecond),
+    ]
+}
+
 fn timestamp_data_type(term: Term) -> NifResult<ColumnDataType> {
     let precision = term.decode::<Atom>()?;
-    if precision == atoms::s() {
-        Ok(ColumnDataType::TimestampSecond)
-    } else if precision == atoms::ms() {
-        Ok(ColumnDataType::TimestampMillisecond)
-    } else if precision == atoms::us() {
-        Ok(ColumnDataType::TimestampMicrosecond)
-    } else if precision == atoms::ns() {
-        Ok(ColumnDataType::TimestampNanosecond)
-    } else {
-        Err(rustler::Error::BadArg)
+    timestamp_units()
+        .into_iter()
+        .find_map(|(unit, dtype)| (unit == precision).then_some(dtype))
+        .ok_or(rustler::Error::BadArg)
+}
+
+fn validate_insert_precision(
+    schema: &TableSchema,
+    requested: ColumnDataType,
+) -> Result<(), Failure> {
+    let index = schema
+        .columns()
+        .iter()
+        .find(|column| column.semantic_type == SemanticType::Timestamp)
+        .ok_or_else(|| Failure::message("DESCRIBE returned no time index"))?;
+    let actual = index.data_type;
+    if requested == actual {
+        return Ok(());
     }
+    let unit = |dtype| {
+        timestamp_units()
+            .into_iter()
+            .find_map(|(unit, ty)| (ty == dtype).then_some(unit))
+            .ok_or_else(|| Failure::message(format!("Unsupported time index type: {dtype:?}")))
+    };
+    Err(Failure::Native(NativeFailure {
+        source: ErrorSource::TimestampPrecisionMismatch {
+            requested: unit(requested)?,
+            actual: unit(actual)?,
+        },
+        ..NativeFailure::local(
+            ErrorKind::InvalidArgument,
+            ErrorStage::Insert,
+            WriteOutcome::NotSent,
+            format!(
+                "Requested {requested:?}, but time index `{}` in table `{}` uses {actual:?}",
+                index.name,
+                schema.name()
+            ),
+        )
+    }))
 }
 
 enum Value {
@@ -904,6 +943,7 @@ enum ErrorSource {
     UnsupportedDataType,
     SerializeMetadata,
     SchemaMismatch,
+    TimestampPrecisionMismatch { requested: Atom, actual: Atom },
     InvalidColumnCount,
     InvalidColumnIndex,
     EmptyRows,
@@ -934,6 +974,7 @@ impl ErrorSource {
             Self::UnsupportedDataType => atoms::unsupported_data_type(),
             Self::SerializeMetadata => atoms::serialize_metadata(),
             Self::SchemaMismatch => atoms::schema_mismatch(),
+            Self::TimestampPrecisionMismatch { .. } => atoms::timestamp_precision_mismatch(),
             Self::InvalidColumnCount => atoms::invalid_column_count(),
             Self::InvalidColumnIndex => atoms::invalid_column_index(),
             Self::EmptyRows => atoms::empty_rows(),
@@ -1119,7 +1160,7 @@ impl NativeFailure {
     }
 
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        let keys = vec![
+        let mut keys = vec![
             atoms::domain().encode(env),
             atoms::kind().encode(env),
             atoms::source().encode(env),
@@ -1129,7 +1170,7 @@ impl NativeFailure {
             atoms::retry_hint().encode(env),
             atoms::message().encode(env),
         ];
-        let values = vec![
+        let mut values = vec![
             atoms::greptimedb().encode(env),
             self.kind.atom().encode(env),
             self.source.atom().encode(env),
@@ -1139,6 +1180,12 @@ impl NativeFailure {
             self.retry_hint.encode(env),
             self.message.encode(env),
         ];
+        if let ErrorSource::TimestampPrecisionMismatch { requested, actual } = self.source {
+            keys.push(atoms::requested_precision().encode(env));
+            values.push(requested.encode(env));
+            keys.push(atoms::actual_precision().encode(env));
+            values.push(actual.encode(env));
+        }
         let details =
             Term::map_from_term_arrays(env, &keys, &values).expect("fixed native error map");
         (atoms::greptimedb_error(), details).encode(env)
@@ -1801,6 +1848,9 @@ async fn perform_statement(
                 TableSchemaLookup::NotFound => None,
             };
             check_operation(deadline, &control)?;
+            if let (Some(metadata), Some(requested)) = (&metadata, timestamp_type) {
+                validate_insert_precision(&metadata.supported_schema, requested)?;
+            }
             let ts_column = client.ts_column.clone();
             let inline = match &metadata {
                 Some(metadata)
@@ -1906,7 +1956,7 @@ async fn perform_statement(
                     util::terms_to_schema_and_rows(
                         rows,
                         ts_column.as_deref().unwrap_or("ts"),
-                        timestamp_type,
+                        timestamp_type.unwrap_or(ColumnDataType::TimestampMillisecond),
                     )
                 })?;
                 let has_json2 = schema.iter().any(util::is_json2_column);

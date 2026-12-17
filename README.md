@@ -215,17 +215,38 @@ Rows = [Row], % Insert a list of rows
 {ok, AffectedRows} = greptimedb_rs:insert(Client, Table, Rows).
 ```
 
-Integer timestamp precision for auto-created tables can be selected with
-`insert/4` (or `insert_async/5`):
+Use `insert/4` or `insert_async/5` to specify the unit of each row's
+`timestamp` (or `ts`) value. Supported units are `s`, `ms`, `us`, and `ns`.
+The driver uses this unit for the time index when it creates a table.
 
 ```erlang
+TableUs = <<"system_metrics_us">>,
 RowsUs = [Row#{timestamp => os:system_time(microsecond)}],
-{ok, AffectedRows} = greptimedb_rs:insert(Client, Table, RowsUs, us).
+{ok, AffectedRows} = greptimedb_rs:insert(Client, TableUs, RowsUs, us).
 ```
 
-Supported units are `s`, `ms`, `us`, and `ns`. `insert/3` and
-`insert_async/4` retain the millisecond default. For existing tables, the
-server schema determines the timestamp type.
+For an existing table, the unit must match the time index, regardless of the
+column name. The driver checks the unit before sending any rows. It never
+rescales timestamps. An empty batch completes with `{ok, 0}` without a schema lookup.
+
+For example, a request in microseconds for a table with a millisecond time
+index returns an error that matches this pattern. For `insert_async/5`, the
+callback receives the error.
+
+```erlang
+{error, {greptimedb_error, #{
+    kind := invalid_argument,
+    source := timestamp_precision_mismatch,
+    stage := insert,
+    requested_precision := us,
+    actual_precision := ms,
+    write_outcome := not_sent,
+    retry_hint := false
+}}}
+```
+
+With `insert/3` and `insert_async/4`, supply timestamps in the existing
+table's time index unit. These calls use milliseconds when creating a table.
 
 ### Error contract
 
@@ -244,8 +265,9 @@ Errors originating in the GreptimeDB SDK are returned as structured facts:
 }}}
 ```
 
-`retry_hint` is supplied by the underlying SDK and is not an application-level
-retry decision. In particular, `write_outcome => unknown` means the request may
+The driver passes through the SDK's `retry_hint` for SDK errors and sets it to
+`false` for precision mismatches. Check `write_outcome` before deciding whether
+to retry. In particular, `write_outcome => unknown` means the request may
 or may not have been applied. Retrying it is at-least-once and can duplicate or
 overwrite rows depending on the target table's merge mode.
 
@@ -271,9 +293,10 @@ end, [make_ref()]},
 % Returns {ok, ConnPid} where ConnPid is the connection process handling the request
 {ok, ConnPid} = greptimedb_rs:insert_async(Client, Table, Rows, Callback).
 
-% Select the timestamp unit used when auto-creating the table:
-RowsUs = [Row#{timestamp => os:system_time(microsecond)}],
-{ok, ConnPid} = greptimedb_rs:insert_async(Client, Table, RowsUs, us, Callback).
+% Specify the timestamp unit for this batch:
+TableUs = <<"system_metrics_us">>,
+AsyncRowsUs = [Row#{timestamp => os:system_time(microsecond)}],
+{ok, ConnPidUs} = greptimedb_rs:insert_async(Client, TableUs, AsyncRowsUs, us, Callback).
 ```
 
 ### 5. Schema-less Insertion & Safety
@@ -291,7 +314,8 @@ The library leverages the schema-less API of the Rust SDK to simplify data writi
 Streaming is recommended for high-volume data ingestion. It establishes a persistent stream to the server.
 
 ### 1. Start a Stream
-Initialize a stream. The schema is automatically inferred from the `FirstRow` provided (or fetched from the server if the table exists).
+Start a stream on an existing table. Stream writes use the unit of the table's
+time index and take no precision argument.
 
 ```erlang
 {ok, Stream} = greptimedb_rs:stream_start(Client, Table, Row).
