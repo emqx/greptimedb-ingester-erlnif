@@ -872,6 +872,42 @@ fn infer_dtype(term: Term) -> ColumnDataType {
     }
 }
 
+pub type ColumnRoles = HashMap<String, SemanticType>;
+
+pub fn column_role_mismatch(
+    mut roles: ColumnRoles,
+    rows: &[Term],
+) -> rustler::NifResult<Option<String>> {
+    for row in rows {
+        for (key, role) in [
+            (atoms::fields(), SemanticType::Field),
+            (atoms::tags(), SemanticType::Tag),
+        ] {
+            let Ok(map) = row.map_get(key) else {
+                continue;
+            };
+            for (name, _) in map.decode::<rustler::MapIterator>()? {
+                let name = match name.decode::<&str>() {
+                    Ok(name) => std::borrow::Cow::Borrowed(name),
+                    Err(_) => std::borrow::Cow::Owned(term_to_string(name)?),
+                };
+                match roles.get(name.as_ref()) {
+                    Some(expected) if *expected != role => {
+                        return Ok(Some(format!(
+                            "Column `{name}` has role {expected:?} but the row supplies {role:?}"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        roles.insert(name.into_owned(), role);
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn term_to_string(term: Term) -> rustler::NifResult<String> {
     if let Ok(s) = term.decode::<String>() {
         Ok(s)

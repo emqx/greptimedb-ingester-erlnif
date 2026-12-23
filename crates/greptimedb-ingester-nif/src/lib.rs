@@ -761,12 +761,35 @@ impl Input {
     }
 
     fn convert<T>(&self, f: impl FnOnce(Vec<Term>) -> NifResult<T>) -> Result<T, Failure> {
+        self.convert_with_roles(None, f)
+    }
+
+    fn convert_with_roles<T>(
+        &self,
+        roles: Option<util::ColumnRoles>,
+        f: impl FnOnce(Vec<Term>) -> NifResult<T>,
+    ) -> Result<T, Failure> {
         self.env.run(|env| {
-            let rows = self
+            let rows: Vec<Term> = self
                 .rows
                 .load(env)
                 .decode()
                 .map_err(|e| Failure::from_nif(env, e))?;
+            if let Some(roles) = roles {
+                if let Some(message) = util::column_role_mismatch(roles, &rows)
+                    .map_err(|e| Failure::from_nif(env, e))?
+                {
+                    return Err(Failure::Native(NativeFailure {
+                        source: ErrorSource::ColumnRoleMismatch,
+                        ..NativeFailure::local(
+                            ErrorKind::InvalidArgument,
+                            ErrorStage::Insert,
+                            WriteOutcome::NotSent,
+                            message,
+                        )
+                    }));
+                }
+            }
             f(rows).map_err(|e| Failure::from_nif(env, e))
         })
     }
@@ -944,6 +967,7 @@ enum ErrorSource {
     SerializeMetadata,
     SchemaMismatch,
     TimestampPrecisionMismatch { requested: Atom, actual: Atom },
+    ColumnRoleMismatch,
     InvalidColumnCount,
     InvalidColumnIndex,
     EmptyRows,
@@ -975,6 +999,7 @@ impl ErrorSource {
             Self::SerializeMetadata => atoms::serialize_metadata(),
             Self::SchemaMismatch => atoms::schema_mismatch(),
             Self::TimestampPrecisionMismatch { .. } => atoms::timestamp_precision_mismatch(),
+            Self::ColumnRoleMismatch => atoms::column_role_mismatch(),
             Self::InvalidColumnCount => atoms::invalid_column_count(),
             Self::InvalidColumnIndex => atoms::invalid_column_index(),
             Self::EmptyRows => atoms::empty_rows(),
@@ -1851,7 +1876,22 @@ async fn perform_statement(
             if let (Some(metadata), Some(requested)) = (&metadata, timestamp_type) {
                 validate_insert_precision(&metadata.supported_schema, requested)?;
             }
-            let ts_column = client.ts_column.clone();
+            let ts_column = client
+                .ts_column
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ts");
+            // Precision-aware inserts require each key to have one role across all rows.
+            // The legacy API keeps its field-over-tag precedence for inferred columns.
+            let mut roles = timestamp_type.map(|_| match &metadata {
+                Some(metadata) => metadata
+                    .supported_schema
+                    .columns()
+                    .iter()
+                    .map(|column| (column.name.clone(), column.semantic_type))
+                    .collect(),
+                None => util::ColumnRoles::from([(ts_column.to_owned(), SemanticType::Timestamp)]),
+            });
             let inline = match &metadata {
                 Some(metadata)
                     if input.small
@@ -1863,7 +1903,8 @@ async fn perform_statement(
                             .iter()
                             .all(|column| column.name.len() <= 128) =>
                 {
-                    input.convert(|rows| {
+                    // A fallback to the codec pool reuses the same validated input.
+                    input.convert_with_roles(roles.take(), |rows| {
                         util::try_encode_known_rows(&metadata.supported_schema, rows)
                     })?
                 }
@@ -1908,7 +1949,7 @@ async fn perform_statement(
                     .runtime
                     .codec_pool
                     .run(control.clone(), deadline, move || {
-                        input.convert(|rows| {
+                        input.convert_with_roles(roles, |rows| {
                             if let Some(plan) = util::analyze_known_columns(&server_columns, &rows)?
                             {
                                 let schema: Vec<ColumnSchema> = plan
@@ -1952,10 +1993,10 @@ async fn perform_statement(
                 (schema, rows, false)
             } else {
                 // Only a confirmed missing table permits local schema inference.
-                let (schema, rows) = input.convert(|rows| {
+                let (schema, rows) = input.convert_with_roles(roles, |rows| {
                     util::terms_to_schema_and_rows(
                         rows,
-                        ts_column.as_deref().unwrap_or("ts"),
+                        ts_column,
                         timestamp_type.unwrap_or(ColumnDataType::TimestampMillisecond),
                     )
                 })?;
