@@ -792,36 +792,25 @@ startup_scenario(pressure) ->
             _ -> min(4096, list_to_integer(Saved))
         end,
     try
-        %% Linux counts threads for the entire UID, even though only this child
-        %% changes its limit. Other processes can move the boundary mid-probe.
-        Panicked = probe_startup_panic(Upper, 5),
-        ?assert(Panicked)
+        case pressure_attempt(1) of
+            ok -> halt(77);
+            limited -> ok
+        end,
+        ok = pressure_attempt(Upper),
+        probe_startup_limits(1, Upper)
     after
         thread_limit(Saved)
     end.
 
-probe_startup_panic(_Upper, 0) ->
-    false;
-probe_startup_panic(Upper, Attempts) ->
-    {Boundary, Panicked} = startup_boundary(1, Upper, false),
-    Outcomes = lists:map(
-        fun(Limit) -> pressure_attempt(max(1, Limit)) end,
-        lists:seq(Boundary - 4, Boundary + 2)
-    ),
-    Panicked orelse lists:member(panic, Outcomes) orelse
-        probe_startup_panic(Upper, Attempts - 1).
-
-startup_boundary(Low, High, Panicked) when Low > High ->
-    case Low of
-        1 -> halt(77);
-        _ -> {Low, Panicked}
-    end;
-startup_boundary(Low, High, Panicked) ->
+%% The codec worker, Tokio worker and runtime owner each need a thread.
+%% Exercise the limits around a successful start to cover partial startup.
+probe_startup_limits(Low, High) when High - Low =< 1 ->
+    lists:foreach(fun pressure_attempt/1, lists:seq(max(1, High - 4), High));
+probe_startup_limits(Low, High) ->
     Middle = (Low + High) div 2,
     case pressure_attempt(Middle) of
-        ok -> startup_boundary(Low, Middle - 1, Panicked);
-        error -> startup_boundary(Middle + 1, High, Panicked);
-        panic -> startup_boundary(Middle + 1, High, true)
+        ok -> probe_startup_limits(Low, Middle);
+        limited -> probe_startup_limits(Middle, High)
     end.
 
 pressure_attempt(Limit) ->
@@ -837,10 +826,11 @@ pressure_attempt(Limit) ->
             Runtime when is_reference(Runtime) ->
                 ok = greptimedb_rs_nif:runtime_stop(Runtime),
                 ok;
-            {error, <<"runtime initialization panicked:", _/binary>>} ->
-                panic;
-            {error, _} ->
-                error;
+            {error, ReasonBin} when is_binary(ReasonBin) ->
+                %% Tokio 1.55 returns the Linux EAGAIN error directly. Older
+                %% versions include the same OS error in a caught panic.
+                ?assertNotEqual(nomatch, binary:match(ReasonBin, <<"(os error 11)">>), ReasonBin),
+                limited;
             _ ->
                 error({unexpected_startup_result, Result})
         end,
