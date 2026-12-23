@@ -733,7 +733,13 @@ startup_child(Scenario, Config) ->
         endpoint => greptimedb_test_server:backend(?config(server, Config))
     },
     Log = filename:join(?config(priv_dir, Config), atom_to_list(Scenario) ++ ".log"),
-    greptimedb_test_server:run_beam(?MODULE, startup_probe, Argument, Log).
+    try
+        greptimedb_test_server:run_beam(?MODULE, startup_probe, Argument, Log)
+    catch
+        error:{beam_exit, Status} ->
+            {ok, Output} = file:read_file(Log),
+            error({beam_exit, Status, Output})
+    end.
 
 startup_probe(#{scenario := Scenario, endpoint := Endpoint}) ->
     logger:set_primary_config(level, error),
@@ -757,12 +763,7 @@ startup_probe(#{scenario := Scenario, endpoint := Endpoint}) ->
         halt(0)
     catch
         Class:Reason:Stack ->
-            logger:error(#{
-                msg => startup_probe_failed,
-                exception => Class,
-                reason => Reason,
-                stacktrace => Stack
-            }),
+            io:format(standard_error, "startup_probe_failed ~p:~p ~p~n", [Class, Reason, Stack]),
             halt(1)
     end.
 
@@ -791,16 +792,24 @@ startup_scenario(pressure) ->
             _ -> min(4096, list_to_integer(Saved))
         end,
     try
-        %% Only this child VM's thread limit changes; the database and parent keep theirs.
-        {Boundary, Panicked} = startup_boundary(1, Upper, false),
-        Outcomes = lists:map(
-            fun(Limit) -> pressure_attempt(max(1, Limit)) end,
-            lists:seq(Boundary - 4, Boundary + 2)
-        ),
-        ?assert(Panicked orelse lists:member(panic, Outcomes))
+        %% Linux counts threads for the entire UID, even though only this child
+        %% changes its limit. Other processes can move the boundary mid-probe.
+        Panicked = probe_startup_panic(Upper, 5),
+        ?assert(Panicked)
     after
         thread_limit(Saved)
     end.
+
+probe_startup_panic(_Upper, 0) ->
+    false;
+probe_startup_panic(Upper, Attempts) ->
+    {Boundary, Panicked} = startup_boundary(1, Upper, false),
+    Outcomes = lists:map(
+        fun(Limit) -> pressure_attempt(max(1, Limit)) end,
+        lists:seq(Boundary - 4, Boundary + 2)
+    ),
+    Panicked orelse lists:member(panic, Outcomes) orelse
+        probe_startup_panic(Upper, Attempts - 1).
 
 startup_boundary(Low, High, Panicked) when Low > High ->
     case Low of
@@ -840,8 +849,8 @@ pressure_attempt(Limit) ->
     Outcome.
 
 thread_limit(Soft) ->
-    _ = prlimit(["--nproc=" ++ Soft ++ ":"]),
-    timer:sleep(20).
+    %% prlimit_output waits for process exit. Probe while the count is still fresh.
+    prlimit(["--nproc=" ++ Soft ++ ":"]).
 
 prlimit(Args) ->
     Port = open_port(
