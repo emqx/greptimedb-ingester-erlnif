@@ -786,11 +786,7 @@ startup_scenario(invalid_config) ->
     );
 startup_scenario(pressure) ->
     Saved = string:trim(prlimit(["--nproc", "--output", "SOFT", "--noheadings"])),
-    Upper =
-        case Saved of
-            "unlimited" -> 4096;
-            _ -> min(4096, list_to_integer(Saved))
-        end,
+    Upper = startup_upper_limit(Saved),
     try
         case pressure_attempt(1) of
             ok -> halt(77);
@@ -801,6 +797,14 @@ startup_scenario(pressure) ->
     after
         thread_limit(Saved)
     end.
+
+%% Linux counts all threads for the real UID. Use the system thread limit
+%% as a finite search bound when the UID has no limit.
+startup_upper_limit("unlimited") ->
+    {ok, Max} = file:read_file("/proc/sys/kernel/threads-max"),
+    binary_to_integer(string:trim(Max));
+startup_upper_limit(Saved) ->
+    list_to_integer(Saved).
 
 %% The codec worker, Tokio worker and runtime owner each need a thread.
 %% Exercise the limits around a successful start to cover partial startup.
