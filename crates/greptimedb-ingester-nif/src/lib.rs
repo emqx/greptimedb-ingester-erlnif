@@ -761,13 +761,12 @@ impl Input {
     }
 
     fn convert<T>(&self, f: impl FnOnce(Vec<Term>) -> NifResult<T>) -> Result<T, Failure> {
-        self.convert_with_roles(None, f)
+        self.with_rows(|env, rows| f(rows).map_err(|e| Failure::from_nif(env, e)))
     }
 
-    fn convert_with_roles<T>(
+    fn with_rows<T>(
         &self,
-        roles: Option<util::ColumnRoles>,
-        f: impl FnOnce(Vec<Term>) -> NifResult<T>,
+        f: impl for<'a> FnOnce(Env<'a>, Vec<Term<'a>>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         self.env.run(|env| {
             let rows: Vec<Term> = self
@@ -775,22 +774,7 @@ impl Input {
                 .load(env)
                 .decode()
                 .map_err(|e| Failure::from_nif(env, e))?;
-            if let Some(roles) = roles {
-                if let Some(message) = util::column_role_mismatch(roles, &rows)
-                    .map_err(|e| Failure::from_nif(env, e))?
-                {
-                    return Err(Failure::Native(NativeFailure {
-                        source: ErrorSource::ColumnRoleMismatch,
-                        ..NativeFailure::local(
-                            ErrorKind::InvalidArgument,
-                            ErrorStage::Insert,
-                            WriteOutcome::NotSent,
-                            message,
-                        )
-                    }));
-                }
-            }
-            f(rows).map_err(|e| Failure::from_nif(env, e))
+            f(env, rows)
         })
     }
 }
@@ -1363,6 +1347,18 @@ enum Failure {
 }
 
 impl Failure {
+    fn column_role_mismatch(name: &str, expected: SemanticType, role: SemanticType) -> Self {
+        Self::Native(NativeFailure {
+            source: ErrorSource::ColumnRoleMismatch,
+            ..NativeFailure::local(
+                ErrorKind::InvalidArgument,
+                ErrorStage::Insert,
+                WriteOutcome::NotSent,
+                format!("Column `{name}` has role {expected:?} but the row supplies {role:?}"),
+            )
+        })
+    }
+
     fn native(
         error: greptimedb_ingester::Error,
         stage: ErrorStage,
@@ -1883,15 +1879,7 @@ async fn perform_statement(
                 .unwrap_or("ts");
             // Precision-aware inserts require each key to have one role across all rows.
             // The legacy API keeps its field-over-tag precedence for inferred columns.
-            let mut roles = timestamp_type.map(|_| match &metadata {
-                Some(metadata) => metadata
-                    .supported_schema
-                    .columns()
-                    .iter()
-                    .map(|column| (column.name.clone(), column.semantic_type))
-                    .collect(),
-                None => util::ColumnRoles::from([(ts_column.to_owned(), SemanticType::Timestamp)]),
-            });
+            let mut check_roles = timestamp_type.is_some();
             let inline = match &metadata {
                 Some(metadata)
                     if input.small
@@ -1904,8 +1892,19 @@ async fn perform_statement(
                             .all(|column| column.name.len() <= 128) =>
                 {
                     // A fallback to the codec pool reuses the same validated input.
-                    input.convert_with_roles(roles.take(), |rows| {
+                    input.with_rows(|env, rows| {
+                        if check_roles {
+                            let roles = metadata
+                                .supported_schema
+                                .columns()
+                                .iter()
+                                .map(|c| (c.name.clone(), c.semantic_type))
+                                .collect();
+                            util::validate_column_roles(roles, &rows)?;
+                            check_roles = false;
+                        }
                         util::try_encode_known_rows(&metadata.supported_schema, rows)
+                            .map_err(|e| Failure::from_nif(env, e))
                     })?
                 }
                 _ => None,
@@ -1949,8 +1948,10 @@ async fn perform_statement(
                     .runtime
                     .codec_pool
                     .run(control.clone(), deadline, move || {
-                        input.convert_with_roles(roles, |rows| {
-                            if let Some(plan) = util::analyze_known_columns(&server_columns, &rows)?
+                        input.with_rows(|env, rows| {
+                            let from_nif = |e| Failure::from_nif(env, e);
+                            if let Some(plan) =
+                                util::analyze_known_columns(&server_columns, &rows, check_roles)?
                             {
                                 let schema: Vec<ColumnSchema> = plan
                                     .column_indices
@@ -1962,7 +1963,6 @@ async fn perform_statement(
                                 } else {
                                     defaults.clone()
                                 };
-                                let env = rows[0].get_env();
                                 let rows = util::terms_to_proto_rows_from_plan(
                                     env,
                                     &server_columns,
@@ -1971,20 +1971,32 @@ async fn perform_statement(
                                     &plan.row_masks,
                                     plan.words,
                                     &defaults,
-                                )?;
+                                )
+                                .map_err(from_nif)?;
                                 Ok((schema, rows))
                             } else {
-                                let columns = util::merge_inferred_columns(server_columns, &rows)?;
-                                let present = util::collect_present_columns(&rows)?;
+                                if check_roles {
+                                    let roles = server_columns
+                                        .iter()
+                                        .map(|c| (c.column_name.clone(), c.semantic_type()))
+                                        .collect();
+                                    util::validate_column_roles(roles, &rows)?;
+                                }
+                                let columns = util::merge_inferred_columns(server_columns, &rows)
+                                    .map_err(from_nif)?;
+                                let present =
+                                    util::collect_present_columns(&rows).map_err(from_nif)?;
                                 let schema = util::retain_present_columns(&columns, &present);
-                                let defaults = if util::rows_have_same_presence(&rows)? {
-                                    std::collections::HashMap::new()
-                                } else {
-                                    defaults.clone()
-                                };
+                                let defaults =
+                                    if util::rows_have_same_presence(&rows).map_err(from_nif)? {
+                                        std::collections::HashMap::new()
+                                    } else {
+                                        defaults.clone()
+                                    };
                                 let rows = util::terms_to_proto_rows_with_columns_and_defaults(
                                     &schema, rows, &defaults,
-                                )?;
+                                )
+                                .map_err(from_nif)?;
                                 Ok((schema, rows))
                             }
                         })
@@ -1993,12 +2005,20 @@ async fn perform_statement(
                 (schema, rows, false)
             } else {
                 // Only a confirmed missing table permits local schema inference.
-                let (schema, rows) = input.convert_with_roles(roles, |rows| {
+                let (schema, rows) = input.with_rows(|env, rows| {
+                    if check_roles {
+                        let roles = util::ColumnRoles::from([(
+                            ts_column.to_owned(),
+                            SemanticType::Timestamp,
+                        )]);
+                        util::validate_column_roles(roles, &rows)?;
+                    }
                     util::terms_to_schema_and_rows(
                         rows,
                         ts_column,
                         timestamp_type.unwrap_or(ColumnDataType::TimestampMillisecond),
                     )
+                    .map_err(|e| Failure::from_nif(env, e))
                 })?;
                 let has_json2 = schema.iter().any(util::is_json2_column);
                 (schema, rows, has_json2)
