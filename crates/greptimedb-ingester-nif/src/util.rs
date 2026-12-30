@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::atoms;
 use crate::types;
+use crate::Failure;
 use greptimedb_ingester::api::v1::column_data_type_extension::TypeExt;
 use greptimedb_ingester::api::v1::value::ValueData;
 use greptimedb_ingester::api::v1::{
@@ -561,7 +562,8 @@ fn row_present_columns<'a>(
 pub fn analyze_known_columns<'a>(
     columns: &[ColumnSchema],
     rows_term: &[Term<'a>],
-) -> rustler::NifResult<Option<KnownBatchPlan<'a>>> {
+    check_roles: bool,
+) -> Result<Option<KnownBatchPlan<'a>>, Failure> {
     if rows_term.is_empty() {
         return Ok(Some(KnownBatchPlan {
             row_terms: Vec::new(),
@@ -577,10 +579,10 @@ pub fn analyze_known_columns<'a>(
     let atom_tags = atoms::tags().to_term(env);
     let atom_timestamp = atoms::timestamp().to_term(env);
     let atom_ts = atoms::ts().to_term(env);
-    let name_to_index: HashMap<Vec<u8>, usize> = columns
+    let name_to_index: HashMap<&[u8], usize> = columns
         .iter()
         .enumerate()
-        .map(|(index, column)| (column.column_name.as_bytes().to_vec(), index))
+        .map(|(index, column)| (column.column_name.as_bytes(), index))
         .collect();
     let words = columns.len().div_ceil(64);
     let mut row_masks = vec![0u64; rows_term.len() * words];
@@ -594,20 +596,31 @@ pub fn analyze_known_columns<'a>(
             .ok()
             .or_else(|| row_term.map_get(atom_ts).ok());
 
-        for map in [fields, tags].into_iter().flatten() {
+        for (map, role) in [(fields, SemanticType::Field), (tags, SemanticType::Tag)] {
+            let Some(map) = map else { continue };
             for (key, _) in map
                 .decode::<rustler::MapIterator>()
-                .map_err(|_| rustler::Error::BadArg)?
+                .map_err(|_| Failure::BadArg)?
             {
                 let known = if let Ok(binary) = key.decode::<rustler::Binary>() {
                     name_to_index.get(binary.as_slice()).copied()
                 } else {
-                    let name = term_to_string(key)?;
+                    let name = term_to_string(key).map_err(|_| Failure::BadArg)?;
                     name_to_index.get(name.as_bytes()).copied()
                 };
                 let Some(column_index) = known else {
                     return Ok(None);
                 };
+                if check_roles {
+                    let column = &columns[column_index];
+                    if column.semantic_type != role as i32 {
+                        return Err(Failure::column_role_mismatch(
+                            &column.column_name,
+                            column.semantic_type(),
+                            role,
+                        ));
+                    }
+                }
                 row_masks[row_index * words + column_index / 64] |= 1 << (column_index % 64);
             }
         }
@@ -870,6 +883,42 @@ fn infer_dtype(term: Term) -> ColumnDataType {
         TermType::Float => ColumnDataType::Float64,
         _ => ColumnDataType::String,
     }
+}
+
+pub type ColumnRoles = HashMap<String, SemanticType>;
+
+pub fn validate_column_roles(mut roles: ColumnRoles, rows: &[Term]) -> Result<(), Failure> {
+    for row in rows {
+        for (key, role) in [
+            (atoms::fields(), SemanticType::Field),
+            (atoms::tags(), SemanticType::Tag),
+        ] {
+            let Ok(map) = row.map_get(key) else {
+                continue;
+            };
+            for (name, _) in map
+                .decode::<rustler::MapIterator>()
+                .map_err(|_| Failure::BadArg)?
+            {
+                let name = match name.decode::<&str>() {
+                    Ok(name) => std::borrow::Cow::Borrowed(name),
+                    Err(_) => {
+                        std::borrow::Cow::Owned(term_to_string(name).map_err(|_| Failure::BadArg)?)
+                    }
+                };
+                match roles.get(name.as_ref()) {
+                    Some(expected) if *expected != role => {
+                        return Err(Failure::column_role_mismatch(&name, *expected, role));
+                    }
+                    Some(_) => {}
+                    None => {
+                        roles.insert(name.into_owned(), role);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn term_to_string(term: Term) -> rustler::NifResult<String> {

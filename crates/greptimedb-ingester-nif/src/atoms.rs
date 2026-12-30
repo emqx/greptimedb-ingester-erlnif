@@ -67,6 +67,7 @@ rustler::atoms! {
     serialize_metadata,
     schema_mismatch,
     timestamp_precision_mismatch,
+    column_role_mismatch,
     requested_precision,
     actual_precision,
     invalid_column_count,

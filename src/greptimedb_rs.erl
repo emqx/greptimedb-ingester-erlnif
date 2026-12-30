@@ -127,6 +127,7 @@
     | serialize_metadata
     | schema_mismatch
     | timestamp_precision_mismatch
+    | column_role_mismatch
     | invalid_column_count
     | invalid_column_index
     | empty_rows

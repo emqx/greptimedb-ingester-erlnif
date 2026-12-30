@@ -245,6 +245,12 @@ callback receives the error.
 }}}
 ```
 
+When you specify a timestamp unit, each column must have one role across the
+batch and match the existing table. A tag cannot also be a field. Supply the
+time index only through the row's top-level `timestamp` or `ts` key. For a new
+table the time index defaults to `ts` unless you configure `ts_column`.
+A conflict returns `column_role_mismatch` with `write_outcome = not_sent`.
+
 With `insert/3` and `insert_async/4`, supply timestamps in the existing
 table's time index unit. These calls use milliseconds when creating a table.
 

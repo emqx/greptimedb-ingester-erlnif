@@ -31,6 +31,10 @@ groups() ->
         t_insert_sync_precision_mismatch,
         t_insert_async_precision_mismatch,
         t_insert_recreated_table_precision,
+        t_insert_column_role_mismatch,
+        t_insert_time_index_collision,
+        t_insert_new_table_time_index_collision,
+        t_insert_mixed_column_roles,
         t_insert_legacy_precision,
         t_insert_sync_custom_ts_column,
         t_insert_sync_ttl_hint,
@@ -511,6 +515,63 @@ t_insert_recreated_table_precision(Config) ->
         [{<<"0">>, s, ns, 1700000000}, {<<"9">>, ns, s, 1700000000123456789}]
     ),
     ok = greptimedb_rs:stop_client(Client).
+
+t_insert_column_role_mismatch(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    Row = #{fields => #{<<"site">> => <<"A">>}, timestamp => 1700000000123},
+    ?assertEqual({ok, 1}, greptimedb_rs:insert(Client, Table, [Row], ms)),
+    Wrong = #{tags => #{<<"site">> => <<"B">>}, timestamp => 1700000000124},
+    assert_column_mismatch(greptimedb_rs:insert(Client, Table, [Wrong], ms), <<"site">>),
+    ?assertEqual([[1]], select_count(Client, Table, <<"COUNT(*)">>)),
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_time_index_collision(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    {ok, _} = greptimedb_rs:query(Client, <<
+        "CREATE TABLE ", Table/binary, " (event_time TIMESTAMP(3) TIME INDEX, ts BIGINT)"
+    >>),
+    Rows = [
+        #{fields => #{<<"event_time">> => I, <<"ts">> => I}, timestamp => 1700000000123 + I}
+     || I <- lists:seq(1, 129)
+    ],
+    Result = await_insert(fun(Cb) -> greptimedb_rs:insert_async(Client, Table, Rows, ms, Cb) end),
+    assert_column_mismatch(Result, <<"event_time">>),
+    ?assertEqual([[0]], select_count(Client, Table, <<"COUNT(*)">>)),
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_new_table_time_index_collision(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    Row = #{fields => #{<<"ts">> => 1, <<"v">> => 2}, timestamp => 1700000000123},
+    assert_column_mismatch(greptimedb_rs:insert(Client, Table, [Row], ms), <<"ts">>),
+    ok = greptimedb_rs:stop_client(Client).
+
+t_insert_mixed_column_roles(Config) ->
+    {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
+    Table = ?table(Config),
+    Rows = [
+        #{tags => #{<<"site">> => <<"A">>}, fields => #{<<"v">> => 1}, timestamp => 1700000000123},
+        #{fields => #{<<"site">> => <<"B">>, <<"v">> => 2}, timestamp => 1700000000124}
+    ],
+    assert_column_mismatch(greptimedb_rs:insert(Client, Table, Rows, ms), <<"site">>),
+    ok = greptimedb_rs:stop_client(Client).
+
+assert_column_mismatch(Result, Name) ->
+    ?assertMatch(
+        {error,
+            {greptimedb_error, #{
+                kind := invalid_argument,
+                source := column_role_mismatch,
+                stage := insert,
+                retry_hint := false,
+                write_outcome := not_sent
+            }}},
+        Result
+    ),
+    {error, {greptimedb_error, #{message := Message}}} = Result,
+    ?assertNotEqual(nomatch, binary:match(Message, Name)).
 
 t_insert_legacy_precision(Config) ->
     {ok, Client} = greptimedb_rs:start_client(?conn_opts(Config)),
